@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Balbal Run</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:#0d0b08;display:flex;align-items:center;justify-content:center;height:100vh;overflow:hidden}
+  canvas{display:block}
+</style>
+</head>
+<body>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/phaser/3.60.0/phaser.min.js"></script>
+<script>
+/*
+  BALBAL RUN — Kamera + Parallax Sistemi
+  ──────────────────────────────────────
+  · pWorldX / eWorldX : dünya koordinatı (sürekli artar)
+  · camX = pWorldX - PLAYER_SX   → oyuncu ekranda PLAYER_SX'te sabit görünür
+  · eSX  = eSX = eWorldX - camX  → düşman da sola koşar, gap kapandıkça yaklaşır
+  · Arkaplan 3 katmanlı parallax ile kayar (gökyüzü/dağlar/zemin)
+*/
+
+const W  = 800, H = 400;
+const GY = 310;            // zemin y
+const PLAYER_SX  = 200;   // oyuncunun sabit ekran x'i
+const INIT_GAP   = 360;   // başlangıç dünya mesafesi
+
+const MODE_CFG = {
+  Kolay:  { pSpeed:3.8,  eSpeed:3.45, obstInt:2400, boostMul:1.55 },
+  Normal: { pSpeed:4.5,  eSpeed:4.12, obstInt:1900, boostMul:1.60 },
+  Zor:    { pSpeed:5.4,  eSpeed:5.05, obstInt:1500, boostMul:1.65 },
+  Sonsuz: { pSpeed:4.2,  eSpeed:3.85, obstInt:1900, boostMul:1.60 },
+};
+
+/* ══════════════════════════════════════════════════
+   MENÜ SAHNESİ
+   ══════════════════════════════════════════════════ */
+class MenuScene extends Phaser.Scene {
+  constructor(){ super('Menu') }
+
+  create(){
+    const bg = this.add.graphics();
+    bg.fillStyle(0x0d0b08); bg.fillRect(0,0,W,H);
+    staticBG(bg);
+
+    this.add.text(W/2, 85, 'BALBAL RUN', {
+      fontFamily:'serif', fontSize:'52px', color:'#e8b84b',
+      stroke:'#0d0b08', strokeThickness:8
+    }).setOrigin(0.5);
+
+    this.add.text(W/2, 146, 'Bozkırda başlar, destanda biter', {
+      fontFamily:'serif', fontSize:'14px', fontStyle:'italic', color:'#9e8c72'
+    }).setOrigin(0.5);
+
+    const modes = [
+      {n:'Kolay', c:0x2e7d52},
+      {n:'Normal',c:0xc4832a},
+      {n:'Zor',   c:0x8b3a2a},
+      {n:'Sonsuz',c:0x4a3a8a},
+    ];
+
+    modes.forEach(({n,c},i)=>{
+      const bx = 100 + i*200;
+      const b = this.add.rectangle(bx, 238, 170, 50, c, 0.14)
+        .setStrokeStyle(1, c).setInteractive({useHandCursor:true});
+      this.add.text(bx, 238, n, {
+        fontFamily:'serif', fontSize:'18px', color:'#f0e4c8'
+      }).setOrigin(0.5);
+      b.on('pointerover', ()=> b.setFillStyle(c, 0.40));
+      b.on('pointerout',  ()=> b.setFillStyle(c, 0.14));
+      b.on('pointerdown', ()=> this.scene.start('Game', {mode:n}));
+    });
+
+    this.add.text(W/2, 305, 'BOŞLUK / ↑ / TIKLAMA : Atla', {
+      fontFamily:'serif', fontSize:'11px', color:'#5a5040', letterSpacing:2
+    }).setOrigin(0.5);
+
+    this.add.text(W/2, 355, '⚡ Atlı Okçu = Hız Boost   🌿 Yeşil = Düşmanı Yavaşlat   🧱 Çin Seddi = Atla!', {
+      fontFamily:'serif', fontSize:'10px', color:'#4a4030'
+    }).setOrigin(0.5);
+  }
+}
+
+/* ══════════════════════════════════════════════════
+   OYUN SAHNESİ
+   ══════════════════════════════════════════════════ */
+class GameScene extends Phaser.Scene {
+  constructor(){ super('Game') }
+
+  init(d){
+    this.mode     = d.mode || 'Normal';
+    const c       = MODE_CFG[this.mode];
+    this.pSpeed   = c.pSpeed;
+    this.eSpeed   = c.eSpeed;
+    this.boostMul = c.boostMul;
+    this.obstInt  = c.obstInt;
+
+    /* Dünya koordinatları */
+    this.pWorldX  = 0;
+    this.eWorldX  = INIT_GAP;   // düşman ileride başlıyor
+
+    /* Fizik */
+    this.pY       = GY - 44;
+    this.pVy      = 0;
+    this.onGround = true;
+
+    /* Zamanlayıcılar & durum */
+    this.score    = 0;
+    this.scoreT   = 0;
+    this.obstT    = c.obstInt + 800;
+    this.pUpT     = 2800;
+    this.boostOn  = false; this.boostT = 0;
+    this.slowOn   = false; this.slowT  = 0;
+
+    this.obstacles = [];
+    this.powerups  = [];
+    this.particles = [];
+    this.isEnded   = false;
+  }
+
+  create(){
+    /* Grafik katmanları — her frame clear + redraw ile scroll sağlanır */
+    this.gSky    = this.add.graphics().setDepth(0);
+    this.gMid    = this.add.graphics().setDepth(1);
+    this.gGround = this.add.graphics().setDepth(2);
+
+    /* Karakter grafikleri */
+    this.pGfx = this.add.graphics().setDepth(10);
+    this.eGfx = this.add.graphics().setDepth(10);
+
+    /* UI */
+    this.buildUI();
+
+    /* Input */
+    this.cursors = this.input.keyboard.createCursorKeys();
+    this.spKey   = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
+    this.input.on('pointerdown', ()=> this.jump());
+  }
+
+  /* ─ UI elemanları ─────────────────────────────── */
+  buildUI(){
+    /* Mesafe çubuğu arka planı */
+    this.add.rectangle(W/2, 22, 366, 16, 0x080605).setDepth(20);
+    this.add.rectangle(W/2, 22, 366, 16, 0, 0)
+      .setStrokeStyle(1, 0xc4832a, 0.5).setDepth(21);
+    this.distFill = this.add.rectangle(W/2-182, 22, 0, 14, 0xe8b84b)
+      .setOrigin(0, 0.5).setDepth(22);
+    this.add.text(W/2-196, 22, '🗿', {fontSize:'13px'}).setOrigin(0.5).setDepth(23);
+    this.add.text(W/2+194, 22, '🏃', {fontSize:'13px'}).setOrigin(0.5).setDepth(23);
+
+    this.scoreTxt = this.add.text(W-14, 14, '0', {
+      fontFamily:'serif', fontSize:'18px', color:'#e8b84b'
+    }).setOrigin(1,0).setDepth(23);
+
+    this.add.text(14, 14, this.mode.toUpperCase(), {
+      fontFamily:'serif', fontSize:'11px', color:'#9e8c72', letterSpacing:3
+    }).setOrigin(0,0).setDepth(23);
+
+    this.stTxt = this.add.text(W/2, 46, '', {
+      fontFamily:'serif', fontSize:'13px', color:'#e8b84b', fontStyle:'italic'
+    }).setOrigin(0.5).setDepth(23).setVisible(false);
+
+    this.boostBar = this.add.rectangle(W/2, 38, 0, 4, 0xe8b84b, 0.85).setDepth(23);
+    this.slowBar  = this.add.rectangle(W/2, 44, 0, 4, 0x1d9e75, 0.85).setDepth(23);
+  }
+
+  /* ─── ANA DÖNGÜ ─────────────────────────────── */
+  update(_time, delta){
+    if(this.isEnded) return;
+    const dt = delta / 16.667;
+
+    /* --- Input --- */
+    if(Phaser.Input.Keyboard.JustDown(this.cursors.up)   ||
+       Phaser.Input.Keyboard.JustDown(this.cursors.space) ||
+       Phaser.Input.Keyboard.JustDown(this.spKey)) this.jump();
+
+    /* --- Oyuncu fiziği (sadece y) --- */
+    if(!this.onGround){
+      this.pVy += 0.52 * dt;
+      this.pY  += this.pVy * dt;
+    }
+    if(this.pY >= GY - 44){
+      this.pY = GY - 44; this.pVy = 0; this.onGround = true;
+    }
+
+    /* --- Güçlendirici timer'ları --- */
+    const curPSpeed = this.boostOn ? this.pSpeed * this.boostMul : this.pSpeed;
+    const curESpeed = this.slowOn  ? this.eSpeed * 0.42          : this.eSpeed;
+
+    if(this.boostOn){
+      this.boostT -= delta;
+      if(this.boostT <= 0) this.boostOn = false;
+      this.boostBar.setSize(200 * Math.max(this.boostT/3000, 0), 4);
+    } else { this.boostBar.setSize(0,4); }
+
+    if(this.slowOn){
+      this.slowT -= delta;
+      if(this.slowT <= 0) this.slowOn = false;
+      this.slowBar.setSize(200 * Math.max(this.slowT/3000, 0), 4);
+    } else { this.slowBar.setSize(0,4); }
+
+    /* --- Dünya hareketi: her ikisi de ilerliyor --- */
+    this.pWorldX += curPSpeed * dt;
+    this.eWorldX += curESpeed * dt;
+
+    /* --- Kamera: oyuncuyu PLAYER_SX'te tut --- */
+    const camX = this.pWorldX - PLAYER_SX;
+
+    /* --- Düşmanın ekran x'i --- */
+    const gap = this.eWorldX - this.pWorldX;  // pozitif = düşman ileride
+    const eSX = PLAYER_SX + gap;
+
+    /* --- Parallax arka plan --- */
+    this.drawParallax(camX);
+
+    /* --- Engel zamanlayıcısı --- */
+    this.obstT -= delta;
+    if(this.obstT <= 0){
+      this.spawnObstacle(camX);
+      this.obstT = this.obstInt + Phaser.Math.Between(-400, 400);
+    }
+
+    /* Engelleri güncelle + çarpışma */
+    for(let i = this.obstacles.length - 1; i >= 0; i--){
+      const o   = this.obstacles[i];
+      const oSX = o.worldX - camX;
+      o.gfx.x   = oSX;
+      /* AABB: oyuncu PLAYER_SX konumunda */
+      if(oSX < PLAYER_SX + 14 && oSX + o.w > PLAYER_SX - 14 && this.pY + 40 > o.topY){
+        this.endGame(false); return;
+      }
+      if(oSX < -120){ o.gfx.destroy(); this.obstacles.splice(i,1); }
+    }
+
+    /* --- Power-up zamanlayıcısı --- */
+    this.pUpT -= delta;
+    if(this.pUpT <= 0){
+      this.spawnPowerup(camX);
+      this.pUpT = 3800 + Phaser.Math.Between(-600, 1400);
+    }
+
+    for(let i = this.powerups.length - 1; i >= 0; i--){
+      const p   = this.powerups[i];
+      const pSX = p.worldX - camX;
+      p.gfx.x   = pSX;
+      if(pSX < PLAYER_SX+18 && pSX+32 > PLAYER_SX-18 &&
+         this.pY < p.screenY+32 && this.pY+44 > p.screenY){
+        this.collectPowerup(p); this.powerups.splice(i,1); continue;
+      }
+      if(pSX < -120){ p.gfx.destroy(); this.powerups.splice(i,1); }
+    }
+
+    /* --- Parçacıklar --- */
+    for(let i = this.particles.length - 1; i >= 0; i--){
+      const p = this.particles[i];
+      p.life -= delta;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 0.18 * dt;
+      p.gfx.setPosition(p.x, p.y).setAlpha(p.life / p.maxLife);
+      if(p.life <= 0){ p.gfx.destroy(); this.particles.splice(i,1); }
+    }
+
+    /* --- Skor --- */
+    this.scoreT += delta;
+    if(this.scoreT >= 100){
+      this.score++; this.scoreT = 0;
+      this.scoreTxt.setText(this.score);
+      if(this.score % 80 === 0 && this.pSpeed < 9){
+        this.pSpeed += 0.10; this.eSpeed += 0.09;
+      }
+    }
+
+    /* --- Mesafe çubuğu --- */
+    const pct = Phaser.Math.Clamp(gap / INIT_GAP, 0, 1);
+    this.distFill.setSize(Phaser.Math.Clamp(362 * (1 - pct), 0, 362), 14);
+
+    /* --- Karakterleri çiz --- */
+    this.drawPlayer(PLAYER_SX, this.pY);
+    this.drawEnemy(eSX, GY - 40);
+
+    /* --- Bitiş koşulları --- */
+    if(this.mode !== 'Sonsuz' && gap <= 48){ this.endGame(true); return; }
+    if(this.mode === 'Sonsuz' && gap < 75) this.eWorldX = this.pWorldX + 75;
+  }
+
+  /* ─── PARALLAX ARKA PLAN ────────────────────── */
+  drawParallax(camX){
+    /* KATMAN 0 — Gökyüzü + uzak dağlar (en yavaş: ×0.06) */
+    const g0 = this.gSky;
+    g0.clear();
+    g0.fillStyle(0x0d0b08); g0.fillRect(0, 0, W, GY + 2);
+
+    /* Ay */
+    g0.fillStyle(0xe8b84b, 0.09); g0.fillCircle(680, 58, 52);
+    g0.fillStyle(0xe8b84b, 0.06); g0.fillCircle(680, 58, 36);
+
+    /* Yıldızlar (statik — sadece ay kayıyor gibi hissettirsin yeter) */
+    g0.fillStyle(0xf0e4c8, 0.30);
+    const starPos = [[60,45],[140,80],[260,35],[400,65],[530,42],[650,85],[750,30],[350,95],[480,22]];
+    starPos.forEach(([sx,sy])=> g0.fillCircle(sx,sy,1.2));
+
+    /* Uzak dağlar parallax ×0.06 */
+    const s0 = (camX * 0.06) % 900;
+    for(let rep = -1; rep <= 1; rep++){
+      const ox = -s0 + rep * 900;
+      g0.fillStyle(0x100d0a);
+      g0.fillTriangle(ox,      GY, ox+130, GY-92,  ox+280, GY);
+      g0.fillTriangle(ox+210,  GY, ox+390, GY-118, ox+570, GY);
+      g0.fillTriangle(ox+495,  GY, ox+660, GY-82,  ox+820, GY);
+    }
+
+    /* KATMAN 1 — Orta tepeler + balbal silüetleri (×0.22) */
+    const g1 = this.gMid;
+    g1.clear();
+
+    const s1 = (camX * 0.22) % 960;
+    for(let rep = -1; rep <= 1; rep++){
+      const ox = -s1 + rep * 960;
+      g1.fillStyle(0x181310);
+      g1.fillTriangle(ox,      GY, ox+155, GY-65,  ox+315, GY);
+      g1.fillTriangle(ox+275,  GY, ox+460, GY-78,  ox+645, GY);
+      g1.fillTriangle(ox+585,  GY, ox+765, GY-58,  ox+925, GY);
+      /* Balbal silüetleri */
+      g1.fillStyle(0x1e1710, 0.65);
+      drawBalbalSil(g1, ox + 95,  GY);
+      drawBalbalSil(g1, ox + 430, GY);
+      drawBalbalSil(g1, ox + 800, GY);
+    }
+
+    /* KATMAN 2 — Zemin + ön detaylar (tam hız ×1.0) */
+    const g2 = this.gGround;
+    g2.clear();
+
+    /* Zemin dolgusu */
+    g2.fillStyle(0x1a1510); g2.fillRect(0, GY, W, H - GY);
+    /* Zemin çizgisi */
+    g2.fillStyle(0xc4832a, 0.22); g2.fillRect(0, GY, W, 2);
+
+    /* Zemin taş detayları (tam hız) */
+    const s2 = camX % 170;
+    g2.lineStyle(0.6, 0xc4832a, 0.10);
+    for(let x = -s2 - 20; x < W + 40; x += 170){
+      g2.lineBetween(x+15,  GY+7,  x+55,  GY+7);
+      g2.lineBetween(x+75,  GY+20, x+125, GY+20);
+      g2.lineBetween(x+45,  GY+34, x+95,  GY+34);
+    }
+
+    /* Taş parçaları */
+    g2.fillStyle(0x2a2218);
+    const s3 = camX % 230;
+    for(let x = -s3 - 20; x < W + 40; x += 230){
+      g2.fillEllipse(x+28,  GY+10, 18, 6);
+      g2.fillEllipse(x+110, GY+22, 14, 5);
+      g2.fillEllipse(x+185, GY+9,  20, 7);
+    }
+
+    /* Ot/çalı silüetleri */
+    g2.fillStyle(0x252015, 0.7);
+    const s4 = camX % 310;
+    for(let x = -s4 - 20; x < W + 40; x += 310){
+      g2.fillTriangle(x+40,  GY,    x+50,  GY-14, x+60,  GY);
+      g2.fillTriangle(x+130, GY,    x+137, GY-10, x+144, GY);
+      g2.fillTriangle(x+230, GY,    x+242, GY-17, x+254, GY);
+    }
+  }
+
+  /* ─── ENGEL ────────────────────────────────── */
+  spawnObstacle(camX){
+    const h  = Phaser.Math.Between(40, 70);
+    const g  = this.add.graphics().setDepth(8);
+
+    /* Çin Seddi mini görünümü */
+    g.fillStyle(0x8b7355); g.fillRect(0, 0, 32, h);
+    /* Mazgallar */
+    for(let i = 0; i < 3; i++) g.fillRect(i*11+1, -14, 9, 16);
+    /* Taş derzleri */
+    g.lineStyle(0.7, 0x6b5535, 0.55);
+    for(let y = 14; y < h; y += 14) g.lineBetween(0, y, 32, y);
+    g.lineBetween(16, 0, 16, h);
+
+    const worldX = camX + W + 60;
+    g.x = W + 60; g.y = GY - h;
+    this.obstacles.push({ gfx:g, w:32, worldX, topY:GY-h });
+  }
+
+  /* ─── POWER-UP ──────────────────────────────── */
+  spawnPowerup(camX){
+    const type    = Math.random() < 0.55 ? 'boost' : 'slow';
+    const g       = this.add.graphics().setDepth(8);
+    const screenY = GY - 85 - Phaser.Math.Between(0, 30);
+
+    if(type === 'boost'){
+      /* Atlı okçu altın daire */
+      g.fillStyle(0xe8b84b);    g.fillCircle(16,16,15);
+      g.fillStyle(0x0d0b08);    g.fillCircle(16,16,9);
+      g.fillStyle(0xfff0aa);    g.fillTriangle(16,4, 8,22, 24,22);
+      g.lineStyle(2,0xfff0aa);  g.strokeCircle(16,16,15);
+    } else {
+      /* Yavaşlatıcı yeşil daire */
+      g.fillStyle(0x1d9e75);   g.fillCircle(16,16,15);
+      g.fillStyle(0x0d0b08);   g.fillCircle(16,16,9);
+      g.fillStyle(0x5dcaa5);   g.fillRect(8,12,16,3); g.fillRect(12,8,3,16);
+      g.lineStyle(2,0x9fe1cb); g.strokeCircle(16,16,15);
+    }
+
+    const worldX = camX + W + 60;
+    g.x = W + 60; g.y = screenY;
+    this.powerups.push({ gfx:g, type, worldX, screenY });
+  }
+
+  collectPowerup(p){
+    p.gfx.destroy();
+    if(p.type === 'boost'){
+      this.boostOn = true; this.boostT = 3000;
+      this.showStatus('⚡ Atlı Okçu — HIZ BOOST!', '#e8b84b');
+    } else {
+      this.slowOn  = true; this.slowT  = 3000;
+      this.showStatus('🌿 Düşman yavaşlıyor!', '#5dcaa5');
+    }
+    this.spawnParticles(PLAYER_SX, this.pY + 20, p.type==='boost' ? 0xe8b84b : 0x1d9e75);
+  }
+
+  spawnParticles(x, y, col){
+    for(let i = 0; i < 10; i++){
+      const a = (i/10) * Math.PI * 2;
+      const g = this.add.circle(x, y, 3, col).setDepth(15);
+      this.particles.push({
+        gfx:g, x, y,
+        vx:Math.cos(a)*3.4, vy:Math.sin(a)*3.4-1.5,
+        life:700, maxLife:700
+      });
+    }
+  }
+
+  showStatus(msg, color){
+    this.stTxt.setText(msg).setColor(color).setVisible(true);
+    this.time.delayedCall(2400, ()=> this.stTxt.setVisible(false));
+  }
+
+  /* ─── ÇİZ: OYUNCU (Balbal) ─────────────────── */
+  drawPlayer(x, y){
+    const g = this.pGfx; g.clear();
+    const t = this.time.now;
+    const ls = Math.sin(t * 0.016) * 9;
+
+    /* Gölge */
+    g.fillStyle(0x000000, 0.18); g.fillEllipse(x, GY+3, 36, 9);
+
+    /* Boost ateşi */
+    if(this.boostOn){
+      const fk = Math.sin(t*0.045)*0.4+0.6;
+      g.fillStyle(0xe8b84b, fk);    g.fillTriangle(x-7,y+50, x+7,y+50, x,y+70);
+      g.fillStyle(0xfff0aa, fk*0.6); g.fillTriangle(x-4,y+50, x+4,y+50, x,y+60);
+    }
+
+    /* Bacaklar */
+    g.fillStyle(0xa87830);
+    g.fillRoundedRect(x-12, y+30, 11, 20+ls, 3);
+    g.fillRoundedRect(x+1,  y+30, 11, 20-ls, 3);
+
+    /* Kollar */
+    g.fillStyle(0xc49840);
+    g.fillRoundedRect(x-23, y+2, 10, 20+ls*0.5, 3);
+    g.fillRoundedRect(x+13, y+2, 10, 20-ls*0.5, 3);
+
+    /* Gövde */
+    g.fillStyle(0xd4a84b);
+    g.fillRoundedRect(x-15, y-2, 30, 36, 5);
+    g.lineStyle(0.8, 0xa87830, 0.6);
+    g.strokeRoundedRect(x-15, y-2, 30, 36, 5);
+    g.lineStyle(0.5, 0x8a6020, 0.4);
+    g.lineBetween(x-8,y+9,  x+8,y+9);
+    g.lineBetween(x-8,y+20, x+8,y+20);
+
+    /* Baş */
+    g.fillStyle(0xc49840);    g.fillEllipse(x, y-14, 28, 28);
+    g.lineStyle(0.8,0xa87830,0.5); g.strokeEllipse(x, y-14, 28, 28);
+    g.fillStyle(0x1a1208);
+    g.fillCircle(x-5, y-15, 2.5);
+    g.fillCircle(x+5, y-15, 2.5);
+    g.fillRect(x-4, y-8, 8, 1.5);
+  }
+
+  /* ─── ÇİZ: DÜŞMAN ──────────────────────────── */
+  drawEnemy(x, y){
+    const g = this.eGfx; g.clear();
+    if(x > W + 90 || x < -90) return;
+    const t  = this.time.now;
+    const ls = Math.sin(t*0.022) * 10;
+
+    /* Gölge */
+    g.fillStyle(0x000000, 0.15); g.fillEllipse(x, GY+3, 32, 8);
+
+    /* Bacaklar (panik — daha hızlı) */
+    g.fillStyle(0x6b2a2a);
+    g.fillRoundedRect(x-10, y+26, 10, 18+ls, 3);
+    g.fillRoundedRect(x+1,  y+26, 10, 18-ls, 3);
+
+    /* Kollar (panikle dışarı açık) */
+    g.fillStyle(0x884030);
+    g.fillRoundedRect(x-21, y+2, 10, 18+ls*0.6, 3);
+    g.fillRoundedRect(x+11, y+2, 10, 18-ls*0.6, 3);
+
+    /* Gövde */
+    g.fillStyle(0x9b4040);
+    g.fillRoundedRect(x-13, y, 26, 30, 4);
+    g.lineStyle(0.8,0x6b2a2a,0.6);
+    g.strokeRoundedRect(x-13, y, 26, 30, 4);
+
+    /* Baş */
+    g.fillStyle(0xa05050); g.fillEllipse(x, y-11, 24, 24);
+    /* Panik gözler — geriye bakıyor */
+    g.fillStyle(0xffffff);
+    g.fillCircle(x-5, y-12, 4); g.fillCircle(x+5, y-12, 4);
+    g.fillStyle(0x1a0808);
+    g.fillCircle(x-7, y-12, 2); g.fillCircle(x+3, y-12, 2);
+
+    /* Yavaşlama efekti */
+    if(this.slowOn){
+      const sa = (t*0.005) % (Math.PI*2);
+      for(let i = 0; i < 3; i++){
+        const a = sa + (i/3)*Math.PI*2;
+        g.fillStyle(0x5dcaa5, 0.75);
+        g.fillCircle(x + Math.cos(a)*13, y-26 + Math.sin(a)*5, 3);
+      }
+    }
+  }
+
+  /* ─── ATLA ──────────────────────────────────── */
+  jump(){
+    if(this.onGround && !this.isEnded){
+      this.pVy = -10.8; this.onGround = false;
+    }
+  }
+
+  endGame(won){
+    this.isEnded = true;
+    this.time.delayedCall(120, ()=>
+      this.scene.start('End', {won, score:this.score, mode:this.mode})
+    );
+  }
+}
+
+/* ══════════════════════════════════════════════════
+   BİTİŞ SAHNESİ
+   ══════════════════════════════════════════════════ */
+class EndScene extends Phaser.Scene {
+  constructor(){ super('End') }
+  init(d){ this.won=d.won; this.score=d.score; this.mode=d.mode; }
+
+  create(){
+    const bg = this.add.graphics();
+    bg.fillStyle(0x0d0b08); bg.fillRect(0,0,W,H);
+    staticBG(bg);
+
+    if(this.won){
+      this.add.text(W/2, 70, 'YAKALADIN!',{
+        fontFamily:'serif', fontSize:'50px', color:'#e8b84b',
+        stroke:'#0d0b08', strokeThickness:8
+      }).setOrigin(0.5);
+      this.add.text(W/2, 130,'Dirsek üstü yan yatış + zıplayış!',{
+        fontFamily:'serif', fontSize:'14px', fontStyle:'italic', color:'#9e8c72'
+      }).setOrigin(0.5);
+
+      /* Sahne: balbal zafer, düşman yere serilmiş */
+      const gg = this.add.graphics().setDepth(5);
+      /* Balbal dik, kol yukarı */
+      gg.fillStyle(0xd4a84b);
+      gg.fillEllipse(W/2-80, GY-92, 28,28);
+      gg.fillRoundedRect(W/2-94, GY-78, 30,36, 5);
+      gg.fillStyle(0xa87830);
+      gg.fillRoundedRect(W/2-92, GY-40, 11,22, 3);
+      gg.fillRoundedRect(W/2-79, GY-40, 11,22, 3);
+      gg.fillStyle(0xc49840);
+      gg.fillRoundedRect(W/2-107, GY-96, 9,32, 3); /* kol zafer */
+      /* Düşman yatık */
+      gg.fillStyle(0x9b4040);
+      gg.fillRoundedRect(W/2-20, GY-26, 116, 26, 6);
+      gg.fillStyle(0xa05050);
+      gg.fillEllipse(W/2+98, GY-14, 24,24);
+      gg.fillStyle(0x6b2a2a);
+      gg.fillRoundedRect(W/2-20, GY-52, 12,28, 3);
+      gg.fillRoundedRect(W/2-6,  GY-60, 12,36, 3);
+      /* Dönen yıldızlar */
+      const sg = this.add.graphics().setDepth(6);
+      sg.fillStyle(0xe8b84b);
+      for(let i=0;i<6;i++){
+        const a=(i/6)*Math.PI*2;
+        sg.fillCircle(W/2-12+Math.cos(a)*26, GY-54+Math.sin(a)*13, 4);
+      }
+      this.tweens.add({targets:sg, angle:360, duration:2600, repeat:-1});
+
+      const pts = this.add.text(W/2, 192, `SKOR: ${this.score}`,{
+        fontFamily:'serif', fontSize:'28px', color:'#f0e4c8'
+      }).setOrigin(0.5);
+      this.tweens.add({targets:pts, y:185, yoyo:true, duration:700, repeat:-1});
+
+    } else {
+      this.add.text(W/2, 88,'ENGELE ÇARPTIN!',{
+        fontFamily:'serif', fontSize:'42px', color:'#8b3a2a',
+        stroke:'#0d0b08', strokeThickness:7
+      }).setOrigin(0.5);
+      this.add.text(W/2, 148,'Bozkır acımasızdır.',{
+        fontFamily:'serif', fontSize:'14px', fontStyle:'italic', color:'#9e8c72'
+      }).setOrigin(0.5);
+      this.add.text(W/2, 200,`SKOR: ${this.score}`,{
+        fontFamily:'serif', fontSize:'26px', color:'#f0e4c8'
+      }).setOrigin(0.5);
+    }
+
+    this.add.text(W/2, 244, `Mod: ${this.mode}`,{
+      fontFamily:'serif', fontSize:'12px', color:'#5a5040', fontStyle:'italic'
+    }).setOrigin(0.5);
+
+    const mkBtn = (x, lbl, col, cb) => {
+      const b = this.add.rectangle(x,292,188,46,col,0.15)
+        .setStrokeStyle(1,col).setInteractive({useHandCursor:true});
+      this.add.text(x,292,lbl,{
+        fontFamily:'serif',fontSize:'14px',color:'#f0e4c8',letterSpacing:2
+      }).setOrigin(0.5).setDepth(1);
+      b.on('pointerover',()=> b.setFillStyle(col,0.42));
+      b.on('pointerout', ()=> b.setFillStyle(col,0.15));
+      b.on('pointerdown', cb);
+    };
+
+    mkBtn(W/2-110,'TEKRAR OYNA', 0xc4832a, ()=> this.scene.start('Game',{mode:this.mode}));
+    mkBtn(W/2+110,'MOD SEÇ',     0x4a3a6a, ()=> this.scene.start('Menu'));
+    this.add.text(W/2,350,'Herhangi bir tuş',{
+      fontFamily:'serif',fontSize:'11px',color:'#3a3028'
+    }).setOrigin(0.5);
+    this.input.keyboard.once('keydown',()=> this.scene.start('Menu'));
+  }
+}
+
+/* ══════════════════════════════════════════════════
+   YARDIMCI FONKSİYONLAR
+   ══════════════════════════════════════════════════ */
+
+/* Menü / Bitiş için statik arka plan */
+function staticBG(g){
+  g.fillStyle(0x100d0a);
+  [[0,GY,130,GY-90,280,GY],[210,GY,395,GY-115,575,GY],[500,GY,665,GY-80,820,GY]]
+    .forEach(([x1,y1,x2,y2,x3,y3])=> g.fillTriangle(x1,y1,x2,y2,x3,y3));
+  g.fillStyle(0x181310);
+  [[0,GY,155,GY-58,315,GY],[285,GY,468,GY-72,648,GY],[608,GY,795,GY-52,820,GY]]
+    .forEach(([x1,y1,x2,y2,x3,y3])=> g.fillTriangle(x1,y1,x2,y2,x3,y3));
+  g.fillStyle(0x1a1510); g.fillRect(0, GY, W, H-GY);
+  g.fillStyle(0xc4832a,0.20); g.fillRect(0, GY, W, 2);
+  g.fillStyle(0xe8b84b,0.08); g.fillCircle(690,58,50);
+  g.fillStyle(0xe8b84b,0.05); g.fillCircle(690,58,36);
+}
+
+/* Arka plandaki balbal taş heykeli silüeti */
+function drawBalbalSil(g, x, groundY){
+  g.fillEllipse(x,       groundY-64, 14, 14);  /* baş */
+  g.fillRect(x-6,        groundY-56, 12, 32);  /* gövde */
+  g.fillRect(x-11,       groundY-52,  8, 20);  /* sol kol */
+  g.fillRect(x+3,        groundY-52,  8, 20);  /* sağ kol */
+  g.fillRect(x-5,        groundY-24,  5, 24);  /* sol bacak */
+  g.fillRect(x+1,        groundY-24,  5, 24);  /* sağ bacak */
+}
+
+/* ══════════════════════════════════════════════════
+   BAŞLAT
+   ══════════════════════════════════════════════════ */
+new Phaser.Game({
+  type: Phaser.AUTO,
+  width: W, height: H,
+  backgroundColor: '#0d0b08',
+  scene: [MenuScene, GameScene, EndScene],
+  parent: document.body,
+  scale:{
+    mode: Phaser.Scale.FIT,
+    autoCenter: Phaser.Scale.CENTER_BOTH
+  }
+});
+</script>
+</body>
+</html>
